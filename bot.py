@@ -9,6 +9,9 @@ import os
 import sys
 import time
 import logging
+import zipfile
+import io
+import shutil
 from pathlib import Path
 import telebot
 from telebot.types import Message
@@ -34,6 +37,24 @@ user_mode = {}  # chat_id -> "auto" or "fast"
 
 DEFAULT_LANG = "persian"
 
+TELEGRAM_MAX_LEN = 4096
+
+
+def _split_long_text(text, max_len=TELEGRAM_MAX_LEN):
+    """Split long text into chunks for Telegram's message limit."""
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        if len(current) + len(line) + 1 > max_len:
+            if current:
+                chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 # ── Handlers ────────────────────────────────────────────────────
 
@@ -47,6 +68,7 @@ def cmd_start(message: Message):
         "• `/mode auto` — ترجمه + نمایش روی تصویر\n"
         "• `/mode fast` — فقط متن ترجمه (سریع‌تر)\n"
         "• `/help` — راهنما\n\n"
+        "📦 میتونی فایل ZIP هم بفرستی! ترجمه همه تصاویر داخلش رو تک‌تک به صورت متن دریافت کن\n\n"
         "فقط کافیه یه عکس بفرستی تا شروع کنم 🚀"
     )
     bot.reply_to(message, welcome, parse_mode="Markdown")
@@ -60,6 +82,7 @@ def cmd_help(message: Message):
         "2️⃣ من پنل‌ها رو تشخیص می‌دم\n"
         "3️⃣ متن هر پنل رو با AI می‌خونم و ترجمه می‌کنم\n"
         "4️⃣ ترجمه رو روی تصویر می‌نویسم\n\n"
+        "📦 **زیپ:** میتونی یه فایل ZIP شامل چندین صفحه بفرستی — تک‌تک ترجمه و به صورت متن می‌فرستم\n\n"
         "🌍 **زبان‌های پشتیبانی شده:**\n"
         "persian, english, korean, japanese, chinese, arabic, turkish,\n"
         "french, german, spanish, russian, hindi, urdu, indonesian,\n"
@@ -190,10 +213,91 @@ def handle_photo(message: Message):
 
 @bot.message_handler(content_types=["document"])
 def handle_document(message: Message):
-    """Handle document (image file) messages."""
+    """Handle document (image or ZIP file) messages."""
     doc = message.document
+    file_name = doc.file_name or ""
+    chat_id = message.chat.id
+
+    # ── ZIP file ─────────────────────────────────────────
+    if doc.mime_type == "application/zip" or file_name.endswith(".zip"):
+        status_msg = bot.reply_to(message, "📦 دریافت زیپ... استخراج تصاویر")
+        try:
+            file_info = bot.get_file(doc.file_id)
+            downloaded = bot.download_file(file_info.file_path)
+
+            # Extract ZIP
+            tmp_dir = Path("/tmp/manga_translations")
+            tmp_dir.mkdir(exist_ok=True)
+
+            extract_dir = tmp_dir / f"zip_{chat_id}_{int(time.time())}"
+            extract_dir.mkdir(exist_ok=True)
+
+            with zipfile.ZipFile(io.BytesIO(downloaded)) as zf:
+                zf.extractall(str(extract_dir))
+
+            # Find images
+            image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+            images = sorted(
+                p for p in extract_dir.rglob("*")
+                if p.suffix.lower() in image_exts
+            )
+
+            if not images:
+                bot.edit_message_text("❌ هیچ تصویری تو زیپ پیدا نشد",
+                                      chat_id, status_msg.message_id)
+                return
+
+            total = len(images)
+            bot.edit_message_text(f"📦 {total} تصویر پیدا شد. شروع ترجمه...",
+                                  chat_id, status_msg.message_id)
+
+            target_lang = user_lang.get(chat_id, DEFAULT_LANG)
+            translator = MangaTranslator(target_lang=target_lang)
+
+            # Translate each image one by one
+            all_results = []
+            for idx, img_path in enumerate(images, 1):
+                try:
+                    bot.edit_message_text(
+                        f"🔄 ترجمه تصویر {idx}/{total}...",
+                        chat_id, status_msg.message_id
+                    )
+                    result = translator.translate_page_fast(str(img_path))
+                    all_results.append(f"📄 **صفحه {idx}**\n{result}")
+                except Exception as e:
+                    all_results.append(f"📄 **صفحه {idx}**\n⚠️ خطا: {e}")
+
+            bot.delete_message(chat_id, status_msg.message_id)
+
+            # Combine all results
+            full_text = "\n\n".join(all_results)
+
+            # Split if too long and send as multiple messages
+            chunks = _split_long_text(full_text)
+
+            for i, chunk in enumerate(chunks):
+                if len(chunks) > 1:
+                    header = f"📝 **ترجمه ({target_lang}) — بخش {i+1}/{len(chunks)}**\n\n"
+                    bot.send_message(chat_id, header + chunk, parse_mode="Markdown")
+                else:
+                    bot.send_message(chat_id, f"📝 **ترجمه ({target_lang}):**\n\n{chunk}",
+                                     parse_mode="Markdown")
+
+            # Cleanup
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+        except Exception as e:
+            log.error(f"ZIP processing failed: {e}")
+            try:
+                bot.edit_message_text(f"❌ خطا در پردازش زیپ: {str(e)[:200]}",
+                                      chat_id, status_msg.message_id)
+            except:
+                bot.reply_to(message, f"❌ خطا: {str(e)[:200]}")
+
+        return
+
+    # ── Single image ─────────────────────────────────────
     if doc.mime_type and doc.mime_type.startswith("image/"):
-        # Treat as image
         chat_id = message.chat.id
         status_msg = bot.reply_to(message, "📥 دریافت تصویر...")
 
@@ -238,7 +342,7 @@ def handle_document(message: Message):
             except:
                 bot.reply_to(message, f"❌ خطا در ترجمه: {str(e)[:200]}")
     else:
-        bot.reply_to(message, "❌ لطفاً فقط تصویر بفرستید (PNG, JPG, WEBP)")
+        bot.reply_to(message, "❌ فقط عکس (PNG, JPG, WEBP) یا فایل ZIP بفرستید")
 
 
 # ── Main ─────────────────────────────────────────────────────────
